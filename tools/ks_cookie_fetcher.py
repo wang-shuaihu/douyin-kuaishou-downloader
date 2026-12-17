@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-"""快手扫码登录获取 Cookie（模仿抖音 tools/cookie_fetcher.py 的交互）。
+"""快手扫码登录获取 Cookie（无需命令行交互，自动检测并保存）。
 
-流程：弹有头浏览器 -> 用户用快手 App 扫码登录 -> 回终端按回车 ->
-从浏览器上下文读取全部 kuaishou Cookie（含 httpOnly，比 F12 手抄更全） ->
-拼接成 polydl 需要的 "k=v; k=v" 字符串写入 config/kuaishou.yaml 的 cookies 字段。
+流程：弹出有头浏览器 -> 用户用快手 App 扫码登录 -> 脚本轮询浏览器 Cookie，
+检测到登录会话（kuaishou.server.web_st / web_ph）后自动读取全部 kuaishou Cookie
+（含 httpOnly，比 F12 手抄更全）并写入 config/kuaishou.yaml 的 cookies 字段，
+随后自动关闭浏览器。全程不需要在命令行按回车，也不依赖命令行窗口是否打开。
 
 用法：
     python ks_cookie_fetcher.py [--config config/kuaishou.yaml]
@@ -19,6 +20,11 @@ DEFAULT_URL = "https://www.kuaishou.com/"
 DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "config" / "kuaishou.yaml"
 # polydl 主页批量下载必需的登录态 Cookie
 REQUIRED = ("kwfv1", "kuaishou.server.web")
+# 登录成功后浏览器里会出现的会话 Cookie（任一非空即视为已登录）
+SESSION_KEYS = ("kuaishou.server.web_st", "kuaishou.server.web_ph")
+LOGIN_POLL_INTERVAL_S = 1.0
+LOGIN_SETTLE_S = 1.5
+LOGIN_TIMEOUT_S = 300.0
 
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
@@ -38,27 +44,49 @@ def write_cookie_config(path: Path, cookie_str: str) -> None:
     text = read_config(path)
     val = "''" if not cookie_str.strip() else "'%s'" % cookie_str.strip().replace("'", "''")
     if re.search(r"(?m)^cookies:.*$", text):
-        text = re.sub(r"(?m)^cookies:.*$", "cookies: %s" % val, text, count=1)
+        text = re.sub(r"(?m)^cookies:.*$", lambda _m: "cookies: %s" % val, text, count=1)
     else:
         text = text.rstrip("\r\n") + "\ncookies: %s\n" % val
     path.write_text(text, encoding="utf-8-sig")
 
 
-async def wait_for_login(page, url: str) -> None:
-    """后台导航，主线程等待用户按回车，避免导航等待期间无法响应。"""
-    nav = asyncio.create_task(
-        page.goto(url, wait_until="domcontentloaded", timeout=120_000)
-    )
-    await asyncio.sleep(0)
-    try:
-        await nav
-    except Exception as exc:
-        print("[提示] 页面加载异常：%s" % str(exc)[:120])
-    print("\n" + "=" * 56)
-    print("  请在浏览器里用【快手 App】扫码登录")
-    print("  登录成功后，回到这个黑色窗口，按【回车键】继续")
-    print("=" * 56 + "\n")
-    await asyncio.to_thread(input)
+def is_target_closed(exc: Exception) -> bool:
+    name = type(exc).__name__
+    return name == "TargetClosedError" or "has been closed" in str(exc) or "Browser closed" in str(exc)
+
+
+async def wait_for_login(context, page, timeout_s: float = LOGIN_TIMEOUT_S) -> bool:
+    """轮询浏览器 Cookie，出现会话 Cookie 即返回 True。"""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    while True:
+        try:
+            if page.is_closed():
+                print("[警告] 浏览器窗口已关闭，未检测到登录。", flush=True)
+                return False
+        except Exception:
+            return False
+
+        try:
+            raw = await context.cookies()
+        except Exception as exc:
+            if is_target_closed(exc):
+                print("[警告] 浏览器窗口已关闭，未检测到登录。", flush=True)
+                return False
+            raw = []
+
+        for c in raw or []:
+            name = c.get("name") or ""
+            value = c.get("value") or ""
+            domain = c.get("domain") or ""
+            if name in SESSION_KEYS and value and "kuaishou" in domain:
+                await asyncio.sleep(LOGIN_SETTLE_S)
+                return True
+
+        if loop.time() >= deadline:
+            print("[警告] 等待扫码登录超时（%d 秒），Cookie 未保存。" % int(timeout_s), flush=True)
+            return False
+        await asyncio.sleep(LOGIN_POLL_INTERVAL_S)
 
 
 async def run(args: argparse.Namespace) -> int:
@@ -66,60 +94,100 @@ async def run(args: argparse.Namespace) -> int:
 
     cfg = Path(args.config).resolve()
     if not cfg.exists():
-        print("[错误] 找不到配置文件：%s" % cfg)
+        print("[错误] 找不到配置文件：%s" % cfg, flush=True)
         return 1
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=args.headless)
         ctx = await browser.new_context()
         page = await ctx.new_page()
+        nav = asyncio.create_task(
+            page.goto(args.url, wait_until="domcontentloaded", timeout=120_000)
+        )
+        await asyncio.sleep(0)
         try:
-            await wait_for_login(page, args.url)
-            # 给用户一点时间让登录态 Cookie 完全落定
-            await page.wait_for_timeout(1200)
-            # 尝试再访问一次首页，触发任何懒加载的登录 Cookie
-            try:
-                await page.goto(args.url, wait_until="domcontentloaded", timeout=60_000)
-                await page.wait_for_timeout(1500)
-            except Exception:
-                pass
+            print(
+                "[提示] 已打开浏览器，请在弹出的窗口中用【快手 App】扫码登录。\n"
+                "[提示] 登录成功后会自动保存 Cookie 并关闭浏览器，无需在命令行按回车或手动关闭窗口。",
+                flush=True,
+            )
+            ok = await wait_for_login(ctx, page)
 
-            cookies = await ctx.cookies()
-            pairs = []
-            for c in cookies:
-                name = c.get("name", "")
-                value = c.get("value", "")
-                domain = c.get("domain", "")
-                # 只保留快手相关域的 Cookie
-                if "kuaishou" in domain or "kuaishou" in args.url:
-                    if name and value is not None:
-                        pairs.append("%s=%s" % (name, value))
-            cookie_str = "; ".join(pairs)
+            if ok:
+                print("[提示] 检测到登录成功，正在读取并保存 Cookie ...", flush=True)
+                try:
+                    await page.wait_for_timeout(800)
+                except Exception:
+                    pass
 
-            if not cookie_str:
-                print("[错误] 未读取到任何快手 Cookie。请确认已成功扫码登录后再按回车。")
-                await browser.close()
-                return 1
+                cookies = await ctx.cookies()
+                pairs = {}
+                for c in cookies or []:
+                    name = c.get("name") or ""
+                    value = c.get("value") or ""
+                    domain = c.get("domain") or ""
+                    if "kuaishou" in domain and name and value is not None:
+                        pairs[name] = value
+                cookie_str = "; ".join("%s=%s" % (k, v) for k, v in pairs.items())
 
-            write_cookie_config(cfg, cookie_str)
-            print("[成功] 已写入 %d 个 Cookie 到：%s" % (len(pairs), cfg))
+                if not cookie_str:
+                    print("[错误] 未读取到任何快手 Cookie，请重新扫码登录。", flush=True)
+                    return 1
 
-            # 校验必需字段
-            missing = [k for k in REQUIRED if k not in cookie_str]
-            if missing:
-                print("[警告] 缺少可能的必需字段：%s" % ", ".join(missing))
-                print("        若下载仍提示 Cookie 不完整，请重新扫码登录后再试。")
-            else:
-                print("[校验] 登录态 Cookie 齐全（kwfv1 + kuaishou.server.web*），可以开始下载。")
-            await browser.close()
-            return 0
-        except Exception as exc:
-            print("[错误] %s: %s" % (type(exc).__name__, exc))
-            try:
-                await browser.close()
-            except Exception:
-                pass
+                write_cookie_config(cfg, cookie_str)
+                print(
+                    "[成功] 已写入 %d 个 Cookie 到：%s" % (len(pairs), cfg),
+                    flush=True,
+                )
+
+                missing = [k for k in REQUIRED if k not in cookie_str]
+                if missing:
+                    print(
+                        "[警告] 缺少可能的必需字段：%s" % ", ".join(missing),
+                        flush=True,
+                    )
+                    print(
+                        "        若下载仍提示 Cookie 不完整，请重新扫码登录后再试。",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        "[校验] 登录态 Cookie 齐全（kwfv1 + kuaishou.server.web*），可以开始下载。",
+                        flush=True,
+                    )
+                return 0
+
+            print(
+                "[错误] 未检测到登录成功（浏览器被关闭或等待超时），Cookie 未保存。",
+                file=sys.stderr,
+                flush=True,
+            )
             return 1
+        except Exception as exc:
+            print("[错误] %s: %s" % (type(exc).__name__, exc), file=sys.stderr, flush=True)
+            return 1
+        finally:
+            if not nav.done():
+                nav.cancel()
+                try:
+                    await nav
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
+            else:
+                try:
+                    nav.result()
+                except Exception:
+                    pass
+            try:
+                await ctx.close()
+            except Exception:
+                pass
+            try:
+                await browser.close()
+            except Exception:
+                pass
 
 
 def main(argv: Sequence[str] | None = None) -> int:

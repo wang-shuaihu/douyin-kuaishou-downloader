@@ -40,7 +40,7 @@ async def interactive_relogin(
     """Open a browser, guide login, capture cookies. Returns fresh cookies or None."""
     print(
         "\n[登录态已失效] 抖音要求重新登录。即将打开浏览器，请完成抖音登录，"
-        "登录成功后回到本终端按 Enter。\n"
+        "登录成功后会自动检测并保存 Cookie。\n"
     )
     try:
         rc = await fetch_cookies(output=cookies_path)

@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import tkinter as tk
@@ -31,6 +32,9 @@ DY_RUN = DY_DIR / "run.py"
 # 下载器日志（GUI 实时显示）
 KS_LOG = BASE / "ks_download.log"
 DY_LOG = BASE / "dy_download.log"
+# 扫码登录子进程日志（无命令行窗口，输出重定向到这里）
+KS_LOGIN_LOG = BASE / "ks_login.log"
+DY_LOGIN_LOG = BASE / "dy_login.log"
 
 # 快手配置与扫码登录脚本已从 GPL 的 KS-Downloader 中独立出来（本项目自有代码）
 CFG_DIR = BASE / "config"
@@ -413,30 +417,61 @@ def launch_kuaishou(urls, number="0"):
 
 
 # ---------- 登录 / Cookie ----------
+def _launch_login_process(cmd, cwd, log_path):
+    """后台静默启动扫码登录脚本（无命令行窗口），日志写入 log_path。返回 (ok, proc, msg)。"""
+    _clean_log(log_path)
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUNBUFFERED"] = "1"
+    logf = open(log_path, "ab")
+    try:
+        proc = subprocess.Popen(
+            cmd, cwd=str(cwd), stdout=logf, stderr=subprocess.STDOUT,
+            creationflags=no_window_flags(), env=env,
+        )
+    except Exception as e:
+        logf.close()
+        return False, None, "启动失败: %s" % e
+    logf.close()
+    return True, proc, "已打开浏览器，请扫码登录（无需操作命令行）"
+
+
 def launch_douyin_login():
+    """启动抖音扫码登录（自动检测登录并保存 Cookie）。返回 (ok, proc, msg)。"""
     py = resolve_python(console=True)
     fetcher = DY_DIR / "tools" / "cookie_fetcher.py"
     if not py or not fetcher.exists():
-        return False, "找不到抖音登录程序"
-    try:
-        subprocess.Popen([py, "-m", "tools.cookie_fetcher", "--config", str(DY_CFG)],
-                         cwd=str(DY_DIR), creationflags=console_flags())
-    except Exception as e:
-        return False, "启动失败: %s" % e
-    return True, "已打开扫码登录窗口，登录后在终端按回车保存"
+        return False, None, "找不到抖音登录程序"
+    return _launch_login_process(
+        [py, "-m", "tools.cookie_fetcher", "--config", str(DY_CFG)],
+        DY_DIR, DY_LOGIN_LOG,
+    )
 
 
 def launch_kuaishou_login():
+    """启动快手扫码登录（自动检测登录并保存 Cookie）。返回 (ok, proc, msg)。"""
     py = resolve_python(console=True)
     if not py or not KS_LOGIN_FETCHER.exists():
-        return False, "找不到快手扫码登录程序"
-    # 用带 playwright 的 Python 环境
+        return False, None, "找不到快手扫码登录程序"
+    return _launch_login_process(
+        [py, str(KS_LOGIN_FETCHER), "--config", str(KS_CFG)],
+        BASE, KS_LOGIN_LOG,
+    )
+
+
+def _tail_log(log_path, max_chars=220):
+    """取日志末尾有信息量的一行，用于登录失败提示。"""
     try:
-        subprocess.Popen([py, str(KS_LOGIN_FETCHER), "--config", str(KS_CFG)],
-                         cwd=str(BASE), creationflags=console_flags())
-    except Exception as e:
-        return False, "启动失败: %s" % e
-    return True, "已打开快手扫码登录窗口，登录后在终端按回车，Cookie 自动保存"
+        if not log_path.exists():
+            return ""
+        lines = [l.strip() for l in log_path.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()]
+        # 优先挑错误/警告行，其次取最后一行
+        for line in reversed(lines):
+            if any(k in line for k in ("错误", "ERROR", "Error", "警告", "WARN", "超时")):
+                return line[:max_chars]
+        return (lines[-1] if lines else "")[:max_chars]
+    except Exception:
+        return ""
 
 
 def read_ks_cookie():
@@ -506,12 +541,12 @@ class PlatformFrame(ttk.Frame):
         login.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(8, 4))
         self.login_var = tk.StringVar(value="")
         if self.login_kind == "douyin":
-            ttk.Label(login, text="扫码登录（下载作者主页/无水印通常需要）：").pack(anchor="w")
+            ttk.Label(login, text="扫码登录（在浏览器扫码，成功后自动保存 Cookie）：").pack(anchor="w")
             ttk.Button(login, text="扫码登录", command=self.douyin_login).pack(anchor="w", pady=(6, 0))
             self.login_var.set(self._douyin_login_status())
             ttk.Label(login, textvariable=self.login_var, foreground="#666").pack(anchor="w", pady=(6, 0))
         else:
-            ttk.Label(login, text="扫码登录（推荐，无需手动复制 Cookie）：").pack(anchor="w")
+            ttk.Label(login, text="扫码登录（在浏览器扫码，成功后自动保存 Cookie，无需手动复制）：").pack(anchor="w")
             ttk.Button(login, text="扫码登录", command=self.kuaishou_login).pack(anchor="w", pady=(6, 0))
             ttk.Label(login, text="扫码失败时，可手动设置：").pack(anchor="w", pady=(6, 0))
             row = ttk.Frame(login)
@@ -543,50 +578,65 @@ class PlatformFrame(ttk.Frame):
     def _douyin_login_status(self):
         return "已登录（Cookie 已保存）" if has_douyin_login() else "未登录：请点【扫码登录】"
 
-    def douyin_login(self):
+    def _login_status_text(self, kind):
+        return self._douyin_login_status() if kind == "douyin" else ks_cookie_status()
+
+    def _login_saved(self, kind):
+        return has_douyin_login() if kind == "douyin" else bool(read_ks_cookie())
+
+    def _start_login(self, kind, launcher, log_path):
+        """启动扫码登录：无命令行窗口，自动检测保存后用状态栏/弹窗提示结果。"""
         if not resolve_python():
             messagebox.showerror("错误", "找不到 Python，请先运行安装脚本")
             return
-        if messagebox.showinfo(
-            "扫码登录",
-            "即将打开浏览器，请用抖音 App 扫码登录。\n"
-            "登录成功后回到终端窗口按回车，Cookie 会自动保存。\n"
-            "（Linux/macOS 请从终端启动本程序，以便看到确认提示。）",
-        ):
-            ok, msg = launch_douyin_login()
-            if ok:
-                self.status.set(msg)
-                self.after(8000, self._refresh_dy_login_status)
-            else:
-                messagebox.showerror("启动失败", msg)
+        old = getattr(self, "_login_proc", None)
+        if old is not None and old.poll() is None:
+            self.status.set("登录窗口已打开，请在浏览器中扫码完成登录")
+            return
+        ok, proc, msg = launcher()
+        if not ok:
+            messagebox.showerror("启动失败", msg)
+            return
+        self._login_proc = proc
+        self._login_kind = kind
+        self._login_log = log_path
+        self._login_started = time.time()
+        self.status.set("%s（登录成功会自动保存 Cookie）" % msg)
+        self.after(800, self._poll_login)
 
-    def _refresh_dy_login_status(self):
-        try:
-            self.login_var.set(self._douyin_login_status())
-        except Exception:
-            pass
+    def _poll_login(self):
+        proc = getattr(self, "_login_proc", None)
+        if proc is None:
+            return
+        kind = self._login_kind
+        rc = proc.poll()
+        if rc is None:
+            if time.time() - getattr(self, "_login_started", time.time()) > 330:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                self._login_proc = None
+                self.status.set("等待扫码超时，请重新点击【扫码登录】")
+                return
+            self.after(1000, self._poll_login)
+            return
+
+        self._login_proc = None
+        log_txt = _tail_log(getattr(self, "_login_log", None))
+        self.login_var.set(self._login_status_text(kind))
+        if rc == 0 and self._login_saved(kind):
+            self.status.set("%s登录成功，Cookie 已保存 ✓" % ("抖音" if kind == "douyin" else "快手"))
+            return
+        detail = log_txt or "浏览器已关闭或等待超时"
+        self.status.set("登录未完成：%s" % detail)
+        messagebox.showwarning("登录未完成", "未保存新的 Cookie：\n%s" % detail)
+
+    def douyin_login(self):
+        self._start_login("douyin", launch_douyin_login, DY_LOGIN_LOG)
 
     def kuaishou_login(self):
-        if not resolve_python():
-            messagebox.showerror("错误", "找不到 Python（需 playwright 浏览器组件）")
-            return
-        if messagebox.showinfo(
-            "快手扫码登录",
-            "即将打开浏览器，请用【快手 App】扫码登录。\n\n"
-            "登录成功后回到终端窗口按回车，Cookie 会自动保存，\n"
-            "无需手动复制。以后下载受限时重复此操作即可。"):
-            ok, msg = launch_kuaishou_login()
-            if ok:
-                self.status.set(msg)
-                self.after(8000, self._refresh_cookie_status)
-            else:
-                messagebox.showerror("启动失败", msg)
-
-    def _refresh_cookie_status(self):
-        try:
-            self.login_var.set(ks_cookie_status())
-        except Exception:
-            pass
+        self._start_login("kuaishou", launch_kuaishou_login, KS_LOGIN_LOG)
 
     def kuaishou_cookie(self):
         win = tk.Toplevel()

@@ -35,6 +35,11 @@ PRIMARY_WAIT_UNTIL = "networkidle"
 FALLBACK_WAIT_UNTIL = "domcontentloaded"
 PRIMARY_TIMEOUT_MS = 300_000
 FALLBACK_TIMEOUT_MS = 300_000
+# 扫码登录自动检测：出现任一非空会话 Cookie 即视为已登录
+LOGIN_COOKIE_KEYS = ("sessionid", "sessionid_ss")
+LOGIN_POLL_INTERVAL_S = 1.0
+LOGIN_SETTLE_S = 1.5
+LOGIN_TIMEOUT_S = 300.0
 
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
@@ -113,28 +118,63 @@ async def capture_cookies(args: argparse.Namespace) -> int:
 
         page.on("request", _on_request)
 
-        print("[INFO] Browser launched. Please complete Douyin login in the opened window.")
-        print("[INFO] Press Enter in this terminal once the homepage shows you are logged in.")
-
-        await wait_for_login_confirmation(page, args.url)
-
-        storage = await context.storage_state()
-        cookies = {
-            cookie["name"]: cookie["value"]
-            for cookie in storage["cookies"]
-            if cookie["domain"].endswith("douyin.com")
-        }
-        cookies = sanitize_cookies(cookies)
-
-        ms_token = await try_extract_ms_token(
-            page, cookies, observed_cookie_headers, observed_mstokens
+        print(
+            "[INFO] 已打开浏览器，请在弹出的窗口中用抖音 App 扫码登录。\n"
+            "[INFO] 登录成功后会自动保存 Cookie 并关闭，无需在命令行按回车或手动关闭窗口。",
+            flush=True,
         )
-        if ms_token and not cookies.get("msToken"):
-            cookies["msToken"] = ms_token
-            print("[INFO] Extracted msToken from alternate sources.")
 
-        await context.close()
-        await browser.close()
+        logged_in = await wait_for_login_auto(page, context, args.url)
+        if not logged_in:
+            print(
+                "[ERROR] 未检测到登录成功（浏览器被关闭或等待超时），Cookie 未保存。",
+                file=sys.stderr,
+                flush=True,
+            )
+            try:
+                await context.close()
+            except Exception:
+                pass
+            try:
+                await browser.close()
+            except Exception:
+                pass
+            return 1
+
+        print("[INFO] 检测到登录成功，正在读取并保存 Cookie ...", flush=True)
+        # 给页面一点时间，让登录跳转后的其余 Cookie / msToken 落定
+        try:
+            await page.wait_for_timeout(1200)
+        except Exception:
+            pass
+
+        try:
+            storage = await context.storage_state()
+            cookies = {
+                cookie["name"]: cookie["value"]
+                for cookie in storage["cookies"]
+                if cookie["domain"].endswith("douyin.com")
+            }
+            cookies = sanitize_cookies(cookies)
+
+            try:
+                ms_token = await try_extract_ms_token(
+                    page, cookies, observed_cookie_headers, observed_mstokens
+                )
+            except Exception:
+                ms_token = None
+            if ms_token and not cookies.get("msToken"):
+                cookies["msToken"] = ms_token
+                print("[INFO] Extracted msToken from alternate sources.", flush=True)
+        finally:
+            try:
+                await context.close()
+            except Exception:
+                pass
+            try:
+                await browser.close()
+            except Exception:
+                pass
 
     picked = cookies if args.include_all else filter_cookies(cookies)
     picked = sanitize_cookies(picked)
@@ -224,6 +264,71 @@ async def goto_with_fallback(page: Any, url: str) -> str:
             )
             return "timeout"
         raise
+
+
+async def wait_for_login_auto(
+    page: Any,
+    context: Any,
+    url: str,
+    timeout_s: float = LOGIN_TIMEOUT_S,
+) -> bool:
+    """打开登录页并轮询浏览器 Cookie；检测到登录会话后自动返回 True。
+
+    不依赖终端输入，命令行窗口关不关都不影响保存时机；若浏览器被关闭或
+    等待超时则返回 False。
+    """
+    nav_task = asyncio.create_task(
+        page.goto(url, wait_until=FALLBACK_WAIT_UNTIL, timeout=120_000)
+    )
+    await asyncio.sleep(0)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    try:
+        while True:
+            try:
+                if page.is_closed():
+                    print("[WARN] 浏览器窗口已关闭，未检测到登录。", flush=True)
+                    return False
+            except Exception:
+                return False
+
+            try:
+                raw_cookies = await context.cookies()
+            except Exception as exc:
+                if is_target_closed_error(exc):
+                    print("[WARN] 浏览器窗口已关闭，未检测到登录。", flush=True)
+                    return False
+                raw_cookies = []
+
+            for cookie in raw_cookies or []:
+                name = cookie.get("name") or ""
+                value = cookie.get("value") or ""
+                domain = cookie.get("domain") or ""
+                if name in LOGIN_COOKIE_KEYS and value and "douyin.com" in domain:
+                    await asyncio.sleep(LOGIN_SETTLE_S)
+                    return True
+
+            if loop.time() >= deadline:
+                print(
+                    f"[WARN] 等待扫码登录超时（{int(timeout_s)} 秒），Cookie 未保存。",
+                    flush=True,
+                )
+                return False
+            await asyncio.sleep(LOGIN_POLL_INTERVAL_S)
+    finally:
+        if not nav_task.done():
+            nav_task.cancel()
+            try:
+                await nav_task
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                print(f"[WARN] Navigation task ended with error: {exc}", flush=True)
+        else:
+            try:
+                nav_task.result()
+            except Exception as exc:
+                print(f"[WARN] Navigation task ended with error: {exc}", flush=True)
 
 
 async def wait_for_login_confirmation(page: Any, url: str, input_func: Any = input) -> None:
