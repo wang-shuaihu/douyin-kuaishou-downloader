@@ -21,11 +21,40 @@ DEFAULT_URL = "https://www.kuaishou.com/"
 DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "config" / "kuaishou.yaml"
 # polydl 主页批量下载必需的登录态 Cookie
 REQUIRED = ("kwfv1", "kuaishou.server.web")
-# 登录成功后浏览器里会出现的会话 Cookie（任一非空即视为已登录）
-SESSION_KEYS = ("kuaishou.server.web_st", "kuaishou.server.web_ph")
+# 登录成功后浏览器写入的会话 Cookie 名称随快手版本变化：
+# 旧版 kuaishou.server.web_st / web_ph，新版 kuaishou.server.webday7_st / webday7_ph 等，
+# 因此按前缀 + 后缀匹配，而不是写死固定名称（写死会漏掉 webday7_st 导致登录后检测不到）。
+SESSION_KEY_RE = re.compile(r"^kuaishou\.server\.web\w*_(st|ph)$", re.IGNORECASE)
 LOGIN_POLL_INTERVAL_S = 1.0
 LOGIN_SETTLE_S = 1.5
 LOGIN_TIMEOUT_S = 300.0
+
+
+def is_session_cookie(name: str, value: str, domain: str) -> bool:
+    """判断是否为快手登录会话 Cookie（任意 kuaishou.server.web*_st/_ph）。"""
+    return bool(name and value and "kuaishou" in (domain or "") and SESSION_KEY_RE.match(name))
+
+
+def session_cookie_names(cookies) -> list:
+    names = []
+    for c in cookies or []:
+        name = c.get("name") or ""
+        if is_session_cookie(name, c.get("value") or "", c.get("domain") or ""):
+            names.append(name)
+    return names
+
+
+def extract_ks_cookies(cookies) -> dict:
+    """取所有快手域 Cookie，同名时优先保留非空值。"""
+    pairs = {}
+    for c in cookies or []:
+        name = c.get("name") or ""
+        value = c.get("value")
+        domain = c.get("domain") or ""
+        if "kuaishou" in domain and name and value is not None:
+            if value or name not in pairs:
+                pairs[name] = value
+    return pairs
 
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
@@ -62,6 +91,7 @@ async def wait_for_login(context, page, timeout_s: float = LOGIN_TIMEOUT_S) -> b
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_s
     while True:
+        raw = []
         try:
             if page.is_closed():
                 print("[警告] 浏览器窗口已关闭，未检测到登录。", flush=True)
@@ -77,16 +107,19 @@ async def wait_for_login(context, page, timeout_s: float = LOGIN_TIMEOUT_S) -> b
                 return False
             raw = []
 
-        for c in raw or []:
-            name = c.get("name") or ""
-            value = c.get("value") or ""
-            domain = c.get("domain") or ""
-            if name in SESSION_KEYS and value and "kuaishou" in domain:
-                await asyncio.sleep(LOGIN_SETTLE_S)
-                return True
+        hits = session_cookie_names(raw)
+        if hits:
+            print("[提示] 检测到登录会话 Cookie：%s" % ", ".join(sorted(set(hits))), flush=True)
+            await asyncio.sleep(LOGIN_SETTLE_S)
+            return True
 
         if loop.time() >= deadline:
-            print("[警告] 等待扫码登录超时（%d 秒），Cookie 未保存。" % int(timeout_s), flush=True)
+            names = sorted({c.get("name") for c in raw or [] if c.get("name")})
+            print(
+                "[警告] 等待扫码登录超时（%d 秒），Cookie 未保存。当前浏览器 Cookie：%s"
+                % (int(timeout_s), ", ".join(names) or "无"),
+                flush=True,
+            )
             return False
         await asyncio.sleep(LOGIN_POLL_INTERVAL_S)
 
@@ -134,14 +167,19 @@ async def run(args: argparse.Namespace) -> int:
                     pass
 
                 cookies = await ctx.cookies()
-                pairs = {}
-                for c in cookies or []:
-                    name = c.get("name") or ""
-                    value = c.get("value") or ""
-                    domain = c.get("domain") or ""
-                    if "kuaishou" in domain and name and value is not None:
-                        pairs[name] = value
+                pairs = extract_ks_cookies(cookies)
                 cookie_str = "; ".join("%s=%s" % (k, v) for k, v in pairs.items())
+
+                # 登录跳转后部分 Cookie（如 kwfv1）可能稍晚落定：补等最多 3 秒
+                for _ in range(6):
+                    if cookie_str and all(k in cookie_str for k in REQUIRED):
+                        break
+                    try:
+                        await asyncio.sleep(0.5)
+                        pairs = extract_ks_cookies(await ctx.cookies())
+                        cookie_str = "; ".join("%s=%s" % (k, v) for k, v in pairs.items())
+                    except Exception:
+                        break
 
                 if not cookie_str:
                     print("[错误] 未读取到任何快手 Cookie，请重新扫码登录。", flush=True)
