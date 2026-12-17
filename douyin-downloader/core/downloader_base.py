@@ -1,6 +1,8 @@
 import asyncio
 import json
+import os
 import re
+import subprocess
 import time
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta
@@ -16,6 +18,7 @@ from control import QueueManager, RateLimiter, RetryHandler
 from core import item_reasons
 from core.api_client import DouyinAPIClient
 from core.comments_collector import CommentsCollector, needs_backfill, read_comments_state
+from core.ffmpeg import resolve_ffmpeg_path
 from core.local_media import LocalMediaIndex
 from core.metadata import (
     build_author_home_url,
@@ -901,6 +904,7 @@ class BaseDownloader(ABC):
                     logger.error(f"Failed downloading image {index} for aweme {aweme_id}")
                     return self._note_item_reason(aweme_id, item_reasons.FAIL_GALLERY_IMAGE)
 
+            live_paths: List[Path] = []
             for index, live_url in image_live_urls:
                 suffix = Path(urlparse(live_url).path).suffix or ".mp4"
                 live_path = save_dir / f"{file_stem}_live_{index}{suffix}"
@@ -913,7 +917,11 @@ class BaseDownloader(ABC):
                 if not success:
                     logger.error(f"Failed downloading live image {index} for aweme {aweme_id}")
                     return self._note_item_reason(aweme_id, item_reasons.FAIL_LIVE_PHOTO)
+                live_paths.append(live_path)
                 downloaded_files.append(live_path)
+            if live_paths:
+                # 实况图原片音轨是静音，网页上听到的是图集背景音乐，混流进去。
+                await self._attach_gallery_music(aweme_data, live_paths, session)
             primary_media_downloaded = True
         else:
             logger.error("Unsupported media type for aweme %s: %s", aweme_id, media_type)
@@ -1726,6 +1734,110 @@ class BaseDownloader(ABC):
             video.get("download_addr"),
             item.get("video_play_addr"),
             item.get("video_download_addr"),
+        )
+
+    async def _attach_gallery_music(
+        self, aweme_data: Dict[str, Any], live_paths: List[Path], session
+    ) -> None:
+        """给实况图视频配上图集的背景音乐。
+
+        抖音实况图的净版原片音轨是一段全静音的 AAC，网页/App 上听到的声音
+        来自图集配乐 ``music.play_url``（播放器叠加在图片/实况上）。这里只下载
+        一次配乐，用 ffmpeg 复制原片视频流、把配乐裁到视频时长后编成 AAC 混入
+        每个实况 mp4——既不引入水印，也避免下载带水印+片尾的 ``download_addr``。
+        任一环节失败都保留原静音视频，不影响作品下载结果。
+        """
+        music = aweme_data.get("music")
+        music_url = self._extract_first_url(music.get("play_url") if isinstance(music, dict) else None)
+        if not music_url:
+            return
+        ffmpeg = resolve_ffmpeg_path(fallback_to_path=True)
+        if not ffmpeg:
+            logger.warning("ffmpeg not found; gallery live photos keep silent audio")
+            return
+        base = live_paths[0]
+        music_tmp = base.with_name(f".{base.stem}_bgm.mp3.tmp")
+        try:
+            ok = await self._download_with_retry(
+                music_url,
+                music_tmp,
+                session,
+                headers=self._download_headers(),
+                optional=True,
+                retry=True,
+            )
+            if not ok or not music_tmp.is_file() or music_tmp.stat().st_size == 0:
+                self._log_download_error(
+                    logger.warning,
+                    f"Failed to download gallery music for {base.name}; live photos keep silent audio",
+                )
+                return
+            for live_path in live_paths:
+                muxed = live_path.with_name(f".{live_path.stem}.mux.tmp")
+                if await self._mux_music_into_video(ffmpeg, live_path, music_tmp, muxed):
+                    muxed.replace(live_path)
+                else:
+                    try:
+                        muxed.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    logger.warning(
+                        "Failed to attach gallery music to %s; kept silent video",
+                        live_path.name,
+                    )
+        except Exception as exc:
+            self._log_download_error(
+                logger.warning, f"Gallery music attach skipped for {base.name}: {exc}"
+            )
+        finally:
+            try:
+                music_tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    @staticmethod
+    async def _mux_music_into_video(
+        ffmpeg: str, video_path: Path, audio_path: Path, output_path: Path
+    ) -> bool:
+        """复制视频流 + 把配乐转 AAC 混流成 mp4（按视频长度裁剪）。"""
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(video_path),
+            "-i",
+            str(audio_path),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+            str(output_path),
+        ]
+        kwargs: Dict[str, Any] = {"capture_output": True, "timeout": 120}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = await asyncio.to_thread(subprocess.run, cmd, **kwargs)
+        except Exception:
+            return False
+        return (
+            proc.returncode == 0
+            and output_path.is_file()
+            and output_path.stat().st_size > 0
         )
 
     @staticmethod
