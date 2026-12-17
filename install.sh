@@ -14,8 +14,44 @@ warn() { printf '    [提示] %s\n' "$1"; }
 
 PYPI_MIRROR="https://pypi.tuna.tsinghua.edu.cn/simple"
 PYPI_HOST="pypi.tuna.tsinghua.edu.cn"
+ALIYUN_MIRROR="https://mirrors.aliyun.com/pypi/simple/"
+ALIYUN_HOST="mirrors.aliyun.com"
 NPM_MIRROR="https://registry.npmmirror.com"
 PW_MIRROR="https://npmmirror.com/mirrors/playwright"
+
+# ---------- 代理处理 ----------
+PROXY_ACTIVE=0
+if [ -n "${HTTPS_PROXY:-}${https_proxy:-}${HTTP_PROXY:-}${http_proxy:-}${ALL_PROXY:-}${all_proxy:-}" ]; then
+  PROXY_ACTIVE=1
+fi
+disable_proxy_env() {
+  unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+  unset npm_config_proxy npm_config_https_proxy NPM_CONFIG_PROXY NPM_CONFIG_HTTPS_PROXY 2>/dev/null || true
+  export NO_PROXY='*' no_proxy='*'
+  PROXY_ACTIVE=0
+}
+pip_try() {
+  "$VPY" -m pip install "$@" --disable-pip-version-check --retries 1 --timeout 20 --no-input
+}
+install_pip() {
+  # 用法: install_pip <标签> <pip install 参数...>
+  local label="$1"; shift
+  if [ "$PROXY_ACTIVE" = "1" ]; then
+    if pip_try "$@"; then return 0; fi
+    warn "通过代理下载失败，自动忽略代理改为直连并切换国内镜像重试..."
+    disable_proxy_env
+    if pip_try "$@" -i "$PYPI_MIRROR" --trusted-host "$PYPI_HOST"; then return 0; fi
+    warn "$label：切换阿里云镜像重试..."
+    if pip_try "$@" -i "$ALIYUN_MIRROR" --trusted-host "$ALIYUN_HOST"; then return 0; fi
+    return 1
+  fi
+  if pip_try "$@"; then return 0; fi
+  warn "$label：默认源失败，切换清华镜像重试..."
+  if pip_try "$@" -i "$PYPI_MIRROR" --trusted-host "$PYPI_HOST"; then return 0; fi
+  warn "$label：切换阿里云镜像重试..."
+  if pip_try "$@" -i "$ALIYUN_MIRROR" --trusted-host "$ALIYUN_HOST"; then return 0; fi
+  return 1
+}
 
 SUDO=""
 if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
@@ -143,20 +179,24 @@ ok "虚拟环境就绪"
 
 # ---------- 3. Python 依赖 ----------
 say "安装 Python 依赖（首次可能需要几分钟）"
-"$VPY" -m pip install --upgrade pip --disable-pip-version-check --quiet || true
+if [ "$PROXY_ACTIVE" = "1" ]; then
+  warn "检测到代理环境变量；若代理不可用会自动忽略并改用直连 + 国内镜像。"
+fi
+"$VPY" -m pip install --upgrade pip --disable-pip-version-check --quiet --retries 0 --timeout 10 >/dev/null 2>&1 || true
 REQ="douyin-downloader/requirements.txt"
-if ! "$VPY" -m pip install -r "$REQ" --disable-pip-version-check; then
-  warn "默认源安装失败，切换清华镜像重试..."
-  "$VPY" -m pip install -r "$REQ" -i "$PYPI_MIRROR" --trusted-host "$PYPI_HOST" --disable-pip-version-check \
-    || { echo "[失败] Python 依赖安装失败，请检查网络后重试。"; exit 1; }
+if ! install_pip "Python 依赖" -r "$REQ"; then
+  echo "[失败] Python 依赖安装失败：已自动尝试官方源、清华/阿里云镜像以及忽略代理直连，均未成功。"
+  echo "       请检查网络连接；若开启了 VPN/代理/加速器，请关闭或更换节点后重试。"
+  exit 1
 fi
 ok "Python 依赖安装完成"
 
 # ---------- 4. Playwright Chromium ----------
 say "安装扫码登录所需的 Chromium"
-"$VPY" -m pip install "playwright>=1.40.0" --disable-pip-version-check --quiet \
-  || "$VPY" -m pip install "playwright>=1.40.0" -i "$PYPI_MIRROR" --trusted-host "$PYPI_HOST" --disable-pip-version-check --quiet \
-  || true
+if ! install_pip "playwright 组件" "playwright>=1.40.0" >/dev/null 2>&1; then
+  warn "playwright 组件安装失败，扫码登录可能不可用。"
+fi
+export PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=30000
 CHROMIUM_OK=0
 if "$VPY" -m playwright install chromium; then
   CHROMIUM_OK=1
@@ -164,6 +204,12 @@ else
   warn "默认源下载 Chromium 失败，切换国内镜像重试..."
   if PLAYWRIGHT_DOWNLOAD_HOST="$PW_MIRROR" "$VPY" -m playwright install chromium; then
     CHROMIUM_OK=1
+  elif [ "$PROXY_ACTIVE" = "1" ]; then
+    warn "通过代理下载失败，自动忽略代理改为直连重试..."
+    disable_proxy_env
+    if PLAYWRIGHT_DOWNLOAD_HOST="$PW_MIRROR" "$VPY" -m playwright install chromium; then
+      CHROMIUM_OK=1
+    fi
   fi
 fi
 if [ "$CHROMIUM_OK" = "1" ]; then
@@ -175,13 +221,20 @@ fi
 # ---------- 5. 快手驱动 ----------
 say "安装快手驱动依赖"
 NPM_OK=0
+npm_try() { (cd ks-polydl && npm install --no-audit --no-fund --fetch-retries=1 --fetch-timeout=30000 "$@"); }
 if [ -n "$NODE_BIN" ] && command -v npm >/dev/null 2>&1; then
-  if (cd ks-polydl && npm install --no-audit --no-fund); then
+  if npm_try; then
     NPM_OK=1
   else
     warn "默认 npm 源失败，切换国内镜像重试..."
-    if (cd ks-polydl && npm install --no-audit --no-fund --registry="$NPM_MIRROR"); then
+    if npm_try --registry="$NPM_MIRROR"; then
       NPM_OK=1
+    elif [ "$PROXY_ACTIVE" = "1" ]; then
+      warn "通过代理下载失败，自动忽略代理改为直连重试..."
+      disable_proxy_env
+      if npm_try --registry="$NPM_MIRROR"; then
+        NPM_OK=1
+      fi
     fi
   fi
 fi

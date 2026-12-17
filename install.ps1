@@ -17,8 +17,12 @@ $venvPy = Join-Path $venvDir "Scripts\python.exe"
 $venvPyW = Join-Path $venvDir "Scripts\pythonw.exe"
 $PYPI_MIRROR = "https://pypi.tuna.tsinghua.edu.cn/simple"
 $PYPI_HOST = "pypi.tuna.tsinghua.edu.cn"
+$ALIYUN_MIRROR = "https://mirrors.aliyun.com/pypi/simple/"
+$ALIYUN_HOST = "mirrors.aliyun.com"
 $NPM_MIRROR = "https://registry.npmmirror.com"
 $PW_MIRROR = "https://npmmirror.com/mirrors/playwright"
+$script:ProxyActive = $false
+$script:ProxyBypassed = $false
 
 function Step([string]$n, [string]$msg) {
     Write-Host ""
@@ -43,6 +47,88 @@ function Refresh-Path {
     $m = [Environment]::GetEnvironmentVariable("Path", "Machine")
     $u = [Environment]::GetEnvironmentVariable("Path", "User")
     $env:Path = (@($m, $u) | Where-Object { $_ }) -join ";"
+}
+
+# ---------- 代理探测 / 自动绕过 ----------
+function Get-ConfiguredProxy {
+    # 环境变量优先（pip / npm 都会读取），其次读 Windows 系统代理（pip 也会读取注册表代理）
+    foreach ($n in @('HTTPS_PROXY','https_proxy','HTTP_PROXY','http_proxy','ALL_PROXY','all_proxy')) {
+        $v = [Environment]::GetEnvironmentVariable($n)
+        if ($v) { return $v }
+    }
+    try {
+        $ie = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+        if ($ie -and $ie.ProxyEnable -eq 1 -and $ie.ProxyServer) {
+            $srv = "$($ie.ProxyServer)".Split(';')[0]
+            if ($srv -match '=') { $srv = $srv.Split('=')[-1] }
+            if ($srv -match '^https?://') { return $srv }
+            return "http://$srv"
+        }
+    } catch {}
+    return $null
+}
+
+function Test-TcpPort([string]$proxyUrl) {
+    try {
+        $u = [Uri]$proxyUrl
+        if (-not $u.Host -or $u.Port -le 0) { return $false }
+        $client = New-Object System.Net.Sockets.TcpClient
+        $iar = $client.BeginConnect($u.Host, $u.Port, $null, $null)
+        $ok = $iar.AsyncWaitHandle.WaitOne(1500)
+        $connected = $ok -and $client.Connected
+        $client.Close()
+        return $connected
+    } catch { return $false }
+}
+
+function Disable-ProxyEnv {
+    if ($script:ProxyBypassed) { return }
+    foreach ($n in @('HTTPS_PROXY','https_proxy','HTTP_PROXY','http_proxy','ALL_PROXY','all_proxy',
+                     'npm_config_proxy','npm_config_https_proxy','NPM_CONFIG_PROXY','NPM_CONFIG_HTTPS_PROXY')) {
+        Remove-Item -Path "Env:$n" -ErrorAction SilentlyContinue
+    }
+    # NO_PROXY=* 让 pip/requests 连注册表里的系统代理也一并绕过
+    $env:NO_PROXY = "*"
+    $env:no_proxy = "*"
+    $script:ProxyBypassed = $true
+    $script:ProxyActive = $false
+}
+
+$script:PipSources = @(
+    @{ Name = 'PyPI 官方源'; Args = @() },
+    @{ Name = '清华镜像'; Args = @('-i', $PYPI_MIRROR, '--trusted-host', $PYPI_HOST) },
+    @{ Name = '阿里云镜像'; Args = @('-i', $ALIYUN_MIRROR, '--trusted-host', $ALIYUN_HOST) }
+)
+
+function Invoke-PipInstall([string[]]$pipArgs, [string]$label, [switch]$Quiet) {
+    # 尝试顺序：代理可用时先走代理；失败立即改直连（绕开代理/注册表），再依次试国内镜像
+    $order = @()
+    if ($script:ProxyActive) {
+        $order += @{ S = 0; Direct = $false }
+        $order += @{ S = 1; Direct = $false }
+        $order += @{ S = 1; Direct = $true }
+        $order += @{ S = 2; Direct = $true }
+        $order += @{ S = 0; Direct = $true }
+    } else {
+        $order += @{ S = 0; Direct = $true }
+        $order += @{ S = 1; Direct = $true }
+        $order += @{ S = 2; Direct = $true }
+    }
+    $idx = 0
+    foreach ($a in $order) {
+        $idx++
+        $src = $script:PipSources[$a.S]
+        if ($a.Direct -and $script:ProxyActive) {
+            Warn "通过代理下载失败，自动忽略代理改为直连重试..."
+            Disable-ProxyEnv
+        }
+        if ($idx -gt 1) { Warn "$label：改用 $($src.Name) 重试（第 $idx 次尝试）..." }
+        $callArgs = @('install') + $pipArgs + @($src.Args) + @('--disable-pip-version-check', '--retries', '1', '--timeout', '20', '--no-input')
+        if ($Quiet) { $callArgs += '--quiet' }
+        & $venvPy -m pip @callArgs
+        if ($LASTEXITCODE -eq 0) { return $true }
+    }
+    return $false
 }
 
 function Test-PythonExe([string]$exe) {
@@ -125,6 +211,18 @@ Write-Host "  视频批量下载器 - 一键安装 (Windows)" -ForegroundColor C
 Write-Host "  自动检测并安装 Python / Node.js 及全部依赖" -ForegroundColor Cyan
 Write-Host "======================================================" -ForegroundColor Cyan
 
+# ---------- 0. 代理探测 ----------
+$proxyUrl = Get-ConfiguredProxy
+if ($proxyUrl) {
+    if (Test-TcpPort $proxyUrl) {
+        $script:ProxyActive = $true
+        Write-Host "检测到系统/环境代理：$proxyUrl（端口可连接）" -ForegroundColor DarkGray
+    } else {
+        Warn "检测到代理 $proxyUrl 但无法连接，已自动忽略代理，改用直连安装。"
+        Disable-ProxyEnv
+    }
+}
+
 # ---------- 1. Python ----------
 Step "1/6" "检查 Python 3.10+"
 $py = Find-Python
@@ -177,34 +275,47 @@ Ok "虚拟环境就绪"
 
 # ---------- 4. Python 依赖 ----------
 Step "4/6" "安装 Python 依赖（首次可能需要几分钟）"
-& $venvPy -m pip install --upgrade pip --disable-pip-version-check --quiet
+# 升级 pip 仅为尽力而为，失败不影响后续（且用极短超时，避免坏代理下长时间卡住）
+& $venvPy -m pip install --upgrade pip --disable-pip-version-check --quiet --retries 0 --timeout 10 2>$null | Out-Null
 $req = Join-Path $dyDir "requirements.txt"
-& $venvPy -m pip install -r $req --disable-pip-version-check
-if ($LASTEXITCODE -ne 0) {
-    Warn "默认源安装失败，切换清华镜像重试..."
-    & $venvPy -m pip install -r $req -i $PYPI_MIRROR --trusted-host $PYPI_HOST --disable-pip-version-check
-    if ($LASTEXITCODE -ne 0) {
-        Fail "Python 依赖安装失败，请检查网络连接后重新运行本脚本。" ""
-    }
+if (-not (Invoke-PipInstall -pipArgs @('-r', $req) -label 'Python 依赖')) {
+    Fail "Python 依赖安装失败：已自动尝试官方源、清华/阿里云镜像以及忽略代理直连，均未成功。`n请检查网络连接；若开启了 VPN/代理/加速器，请关闭或更换节点后重新运行本脚本。" ""
 }
 Ok "Python 依赖安装完成"
 
 # ---------- 5. Playwright Chromium ----------
 Step "5/6" "安装扫码登录所需的 Chromium"
-& $venvPy -m pip install "playwright>=1.40.0" --disable-pip-version-check --quiet
-if ($LASTEXITCODE -ne 0) {
-    & $venvPy -m pip install "playwright>=1.40.0" -i $PYPI_MIRROR --trusted-host $PYPI_HOST --disable-pip-version-check --quiet
-}
+$pwPkgOk = Invoke-PipInstall -pipArgs @('playwright>=1.40.0') -label 'playwright 组件' -Quiet
 $chromiumOk = $false
-& $venvPy -m playwright install chromium
-if ($LASTEXITCODE -eq 0) {
-    $chromiumOk = $true
-} else {
-    Warn "默认源下载 Chromium 失败，切换国内镜像重试..."
-    $env:PLAYWRIGHT_DOWNLOAD_HOST = $PW_MIRROR
-    & $venvPy -m playwright install chromium
-    if ($LASTEXITCODE -eq 0) { $chromiumOk = $true }
+if ($pwPkgOk) {
+    $env:PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT = "30000"
+    $pwTries = @()
+    if ($script:ProxyActive) {
+        $pwTries += @{ Host = $null; Direct = $false; Label = '默认源' }
+        $pwTries += @{ Host = $PW_MIRROR; Direct = $false; Label = '国内镜像' }
+        $pwTries += @{ Host = $PW_MIRROR; Direct = $true; Label = '国内镜像（直连）' }
+        $pwTries += @{ Host = $null; Direct = $true; Label = '默认源（直连）' }
+    } else {
+        $pwTries += @{ Host = $null; Direct = $true; Label = '默认源' }
+        $pwTries += @{ Host = $PW_MIRROR; Direct = $true; Label = '国内镜像' }
+    }
+    $ti = 0
+    foreach ($t in $pwTries) {
+        $ti++
+        if ($t.Direct -and $script:ProxyActive) {
+            Warn "通过代理下载 Chromium 失败，自动忽略代理改为直连重试..."
+            Disable-ProxyEnv
+        }
+        if ($ti -gt 1) { Warn "Chromium：改用 $($t.Label) 重试（第 $ti 次尝试）..." }
+        if ($t.Host) { $env:PLAYWRIGHT_DOWNLOAD_HOST = $t.Host }
+        else { Remove-Item Env:PLAYWRIGHT_DOWNLOAD_HOST -ErrorAction SilentlyContinue }
+        & $venvPy -m playwright install chromium
+        if ($LASTEXITCODE -eq 0) { $chromiumOk = $true; break }
+    }
     Remove-Item Env:PLAYWRIGHT_DOWNLOAD_HOST -ErrorAction SilentlyContinue
+    Remove-Item Env:PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT -ErrorAction SilentlyContinue
+} else {
+    Warn "playwright 组件安装失败，扫码登录可能不可用；稍后重新运行本脚本即可补装。"
 }
 if ($chromiumOk) { Ok "Chromium 就绪" } else { Warn "Chromium 安装失败，扫码登录可能不可用；稍后重新运行本脚本即可补装。" }
 
@@ -214,13 +325,30 @@ $npmOk = $false
 if ($nodeExe -and (Test-Path -LiteralPath $ksDir)) {
     $npmCmd = Join-Path $nodeDir "npm.cmd"
     if (Test-Path -LiteralPath $npmCmd) {
-        Push-Location $ksDir
-        & $npmCmd install --no-audit --no-fund
-        if ($LASTEXITCODE -ne 0) {
-            Warn "默认 npm 源失败，切换国内镜像重试..."
-            & $npmCmd install --no-audit --no-fund --registry=$NPM_MIRROR
+        $npmTries = @()
+        if ($script:ProxyActive) {
+            $npmTries += @{ Registry = $null; Direct = $false }
+            $npmTries += @{ Registry = $NPM_MIRROR; Direct = $false }
+            $npmTries += @{ Registry = $NPM_MIRROR; Direct = $true }
+            $npmTries += @{ Registry = $null; Direct = $true }
+        } else {
+            $npmTries += @{ Registry = $null; Direct = $true }
+            $npmTries += @{ Registry = $NPM_MIRROR; Direct = $true }
         }
-        if ($LASTEXITCODE -eq 0) { $npmOk = $true }
+        Push-Location $ksDir
+        $ni = 0
+        foreach ($t in $npmTries) {
+            $ni++
+            if ($t.Direct -and $script:ProxyActive) {
+                Warn "通过代理下载 npm 依赖失败，自动忽略代理改为直连重试..."
+                Disable-ProxyEnv
+            }
+            if ($ni -gt 1) { Warn "快手驱动：重试中（第 $ni 次尝试）..." }
+            $npmArgs = @('install', '--no-audit', '--no-fund', '--fetch-retries=1', '--fetch-timeout=30000')
+            if ($t.Registry) { $npmArgs += "--registry=$($t.Registry)" }
+            & $npmCmd @npmArgs
+            if ($LASTEXITCODE -eq 0) { $npmOk = $true; break }
+        }
         Pop-Location
     } else {
         Warn "未找到 npm.cmd，跳过快手驱动安装。"
