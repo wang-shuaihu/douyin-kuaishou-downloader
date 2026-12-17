@@ -686,6 +686,49 @@ class PlatformFrame(ttk.Frame):
         return "抖音任务已结束（退出码 %s），详见日志" % rc
 
 
+def _start_env_repair(label, root):
+    """点击【一键修复环境】：开独立窗口运行安装脚本，结束后自动刷新顶部自检。"""
+    old = getattr(_start_env_repair, "proc", None)
+    if old is not None and old.poll() is None:
+        messagebox.showinfo("正在安装", "环境安装/修复正在进行，请查看安装窗口。")
+        return
+    try:
+        if IS_WIN:
+            ps1 = BASE / "install.ps1"
+            if not ps1.exists():
+                raise FileNotFoundError("找不到 install.ps1")
+            cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1), "-NoLaunch"]
+            flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+        else:
+            sh = BASE / "install.sh"
+            if not sh.exists():
+                raise FileNotFoundError("找不到 install.sh")
+            cmd = ["bash", str(sh), "--no-launch"]
+            flags = 0
+        proc = subprocess.Popen(cmd, cwd=str(BASE), creationflags=flags)
+    except Exception as e:
+        messagebox.showerror("启动失败", "无法启动安装脚本：%s" % e)
+        return
+    _start_env_repair.proc = proc
+    try:
+        label.config(text="正在安装/修复环境... 完成后会自动刷新", foreground="#b26a00")
+    except Exception:
+        pass
+
+    def poll():
+        if proc.poll() is None:
+            root.after(1500, poll)
+            return
+        try:
+            label.config(text=env_report(), foreground="#888")
+        except Exception:
+            pass
+        if proc.returncode != 0:
+            messagebox.showwarning("安装未完成", "环境安装/修复未成功，请查看安装窗口的提示后重试。")
+
+    root.after(1500, poll)
+
+
 def main():
     ensure_configs()
     root = tk.Tk()
@@ -705,8 +748,13 @@ def main():
     nb.add(dy, text="  抖音  ")
     nb.add(ks, text="  快手  ")
 
-    ttk.Label(root, text=env_report(), foreground="#888", font=("Microsoft YaHei", 8),
-              wraplength=680, justify="left").pack(pady=(0, 4))
+    env_frame = ttk.Frame(root)
+    env_frame.pack(fill="x", padx=12, pady=(0, 4))
+    env_label = ttk.Label(env_frame, text=env_report(), foreground="#888", font=("Microsoft YaHei", 8),
+                          wraplength=560, justify="left")
+    env_label.pack(side="left", fill="x", expand=True)
+    ttk.Button(env_frame, text="一键修复环境",
+               command=lambda: _start_env_repair(env_label, root)).pack(side="right", padx=(8, 0))
     ttk.Label(root, text="提示：点“保存并下载”即在后台静默下载，进度实时显示在日志区。两个平台都支持作者主页批量和作品链接；登录点【扫码登录】。",
               foreground="#666").pack(pady=(0, 10))
 
