@@ -123,6 +123,20 @@ def ensure_configs():
             shutil.copyfile(KS_CFG_EXAMPLE, KS_CFG)
     except Exception:
         pass
+    # 非 Windows：示例里的 D:/快手 默认路径在 Linux/macOS 无效，改为用户目录下的 ~/快手
+    try:
+        if not IS_WIN and KS_CFG.exists():
+            t = KS_CFG.read_text(encoding="utf-8-sig")
+            if re.search(r"(?m)^download_root:\s*'[A-Za-z]:/", t):
+                base_dir = str(Path.home()).replace("\\", "/").rstrip("/")
+                root = base_dir + "/快手"
+                work = base_dir + "/"
+                t = re.sub(r"(?m)^download_root:.*$", "download_root: '%s'" % root, t, count=1)
+                t = re.sub(r"(?m)^work_path:.*$", "work_path: %s" % work, t, count=1)
+                t = re.sub(r"(?m)^folder_name:.*$", "folder_name: 快手", t, count=1)
+                KS_CFG.write_text(t, encoding="utf-8-sig")
+    except Exception:
+        pass
 
 
 def env_report():
@@ -165,10 +179,13 @@ def disp_path(p):
 
 
 def valid_path(p):
-    """接受 Windows 盘符、Unix 绝对路径、用户目录和相对路径。"""
+    """Windows 接受盘符路径；所有平台接受绝对路径和 ./ ../ 相对路径。"""
     if not p:
         return False
-    return bool(re.match(r"^[A-Za-z]:/", p) or p.startswith("/") or p.startswith("./") or p.startswith("../"))
+    p = str(p)
+    if IS_WIN and re.match(r"^[A-Za-z]:/", p):
+        return True
+    return p.startswith("/") or p.startswith("./") or p.startswith("../")
 
 
 def real_path(p):
@@ -182,9 +199,11 @@ def read_dy():
     path, urls = "", []
     if DY_CFG.exists():
         text = DY_CFG.read_text(encoding="utf-8")
-        m = re.search(r"(?m)^path:\s*'([^']*)'", text)
+        # 兼容带引号（'...' / "..."）与不带引号（示例默认 ./Downloaded/）的写法
+        m = re.search(r"""(?m)^path:[ \t]*(?:'([^']*)'|"([^"]*)"|([^\r\n#]+?))[ \t]*(?:#.*)?$""", text)
         if m:
-            path = disp_path(m.group(1))
+            raw = next((g for g in m.groups() if g is not None), "").strip()
+            path = disp_path(norm_path(raw)) if raw else ""
         m = re.search(r"(?m)^link:[ \t]*\n((?:[ \t]*-[ \t]+.*\n?)*)", text)
         if m:
             for line in m.group(1).splitlines():
