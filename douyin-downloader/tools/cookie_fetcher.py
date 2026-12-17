@@ -78,6 +78,11 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         action="store_true",
         help="Store every cookie from douyin.com instead of the recommended subset",
     )
+    parser.add_argument(
+        "--keep-open",
+        action="store_true",
+        help="登录成功后保持浏览器窗口打开，直到用户手动关闭（GUI 使用）",
+    )
     return parser.parse_args(argv)
 
 
@@ -120,7 +125,8 @@ async def capture_cookies(args: argparse.Namespace) -> int:
 
         print(
             "[INFO] 已打开浏览器，请在弹出的窗口中用抖音 App 扫码登录。\n"
-            "[INFO] 登录成功后会自动保存 Cookie 并关闭，无需在命令行按回车或手动关闭窗口。",
+            "[INFO] 登录成功后会自动保存 Cookie，无需在命令行按回车或手动关闭窗口。"
+            + ("（浏览器窗口将保持打开直到手动关闭）" if getattr(args, "keep_open", False) else ""),
             flush=True,
         )
 
@@ -131,14 +137,6 @@ async def capture_cookies(args: argparse.Namespace) -> int:
                 file=sys.stderr,
                 flush=True,
             )
-            try:
-                await context.close()
-            except Exception:
-                pass
-            try:
-                await browser.close()
-            except Exception:
-                pass
             return 1
 
         print("[INFO] 检测到登录成功，正在读取并保存 Cookie ...", flush=True)
@@ -166,31 +164,54 @@ async def capture_cookies(args: argparse.Namespace) -> int:
             if ms_token and not cookies.get("msToken"):
                 cookies["msToken"] = ms_token
                 print("[INFO] Extracted msToken from alternate sources.", flush=True)
-        finally:
-            try:
-                await context.close()
-            except Exception:
-                pass
-            try:
-                await browser.close()
-            except Exception:
-                pass
+        except Exception as exc:
+            print(
+                f"[ERROR] 读取浏览器 Cookie 失败：{exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
 
-    picked = cookies if args.include_all else filter_cookies(cookies)
-    picked = sanitize_cookies(picked)
+        picked = cookies if args.include_all else filter_cookies(cookies)
+        picked = sanitize_cookies(picked)
+        if not picked:
+            print(
+                "[ERROR] 未读取到有效的抖音 Cookie，请重新扫码登录。",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(picked, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"[INFO] Saved {len(picked)} cookie(s) to {args.output.resolve()}")
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(picked, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"[INFO] Saved {len(picked)} cookie(s) to {args.output.resolve()}", flush=True)
 
-    missing = REQUIRED_KEYS - picked.keys()
-    if missing:
-        print(f"[WARN] Missing required cookie keys: {', '.join(sorted(missing))}")
+        missing = REQUIRED_KEYS - picked.keys()
+        if missing:
+            print(f"[WARN] Missing required cookie keys: {', '.join(sorted(missing))}", flush=True)
 
-    if args.config:
-        update_config(args.config, picked)
+        if args.config:
+            update_config(args.config, picked)
 
-    return 0
+        if getattr(args, "keep_open", False):
+            print(
+                "[INFO] Cookie 已保存，浏览器窗口保持打开，可继续使用或手动关闭；"
+                "关闭浏览器不影响已保存的登录态。",
+                flush=True,
+            )
+            await wait_for_browser_closed(page)
+        return 0
+
+
+async def wait_for_browser_closed(page: Any, interval_s: float = 1.0) -> None:
+    """登录成功后保持浏览器窗口打开，直到用户手动关闭页面/浏览器。"""
+    while True:
+        try:
+            if page.is_closed():
+                return
+        except Exception:
+            return
+        await asyncio.sleep(interval_s)
 
 
 async def fetch_cookies(

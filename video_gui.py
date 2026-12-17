@@ -443,7 +443,7 @@ def launch_douyin_login():
     if not py or not fetcher.exists():
         return False, None, "找不到抖音登录程序"
     return _launch_login_process(
-        [py, "-m", "tools.cookie_fetcher", "--config", str(DY_CFG)],
+        [py, "-m", "tools.cookie_fetcher", "--config", str(DY_CFG), "--keep-open"],
         DY_DIR, DY_LOGIN_LOG,
     )
 
@@ -454,9 +454,31 @@ def launch_kuaishou_login():
     if not py or not KS_LOGIN_FETCHER.exists():
         return False, None, "找不到快手扫码登录程序"
     return _launch_login_process(
-        [py, str(KS_LOGIN_FETCHER), "--config", str(KS_CFG)],
+        [py, str(KS_LOGIN_FETCHER), "--config", str(KS_CFG), "--keep-open"],
         BASE, KS_LOGIN_LOG,
     )
+
+
+def _login_artifacts(kind):
+    """登录脚本成功后会被改写的文件：用于区分「本次新保存」和旧的已有 Cookie。"""
+    if kind == "douyin":
+        return list(DY_COOKIES) + [DY_CFG]
+    return [KS_CFG]
+
+
+def _login_artifact_snapshot(kind):
+    snap = {}
+    for p in _login_artifacts(kind):
+        try:
+            st = p.stat()
+            snap[str(p)] = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            snap[str(p)] = (0, 0)
+    return snap
+
+
+def _login_artifact_changed(kind, before):
+    return bool(before) and _login_artifact_snapshot(kind) != before
 
 
 def _tail_log(log_path, max_chars=220):
@@ -585,7 +607,7 @@ class PlatformFrame(ttk.Frame):
         return has_douyin_login() if kind == "douyin" else bool(read_ks_cookie())
 
     def _start_login(self, kind, launcher, log_path):
-        """启动扫码登录：无命令行窗口，自动检测保存后用状态栏/弹窗提示结果。"""
+        """启动扫码登录：无命令行窗口，自动检测保存；登录后浏览器保持打开。"""
         if not resolve_python():
             messagebox.showerror("错误", "找不到 Python，请先运行安装脚本")
             return
@@ -593,6 +615,8 @@ class PlatformFrame(ttk.Frame):
         if old is not None and old.poll() is None:
             self.status.set("登录窗口已打开，请在浏览器中扫码完成登录")
             return
+        self._login_before = _login_artifact_snapshot(kind)
+        self._login_notified = False
         ok, proc, msg = launcher()
         if not ok:
             messagebox.showerror("启动失败", msg)
@@ -601,7 +625,7 @@ class PlatformFrame(ttk.Frame):
         self._login_kind = kind
         self._login_log = log_path
         self._login_started = time.time()
-        self.status.set("%s（登录成功会自动保存 Cookie）" % msg)
+        self.status.set("%s（登录成功后自动保存 Cookie，浏览器窗口保持打开）" % msg)
         self.after(800, self._poll_login)
 
     def _poll_login(self):
@@ -609,9 +633,19 @@ class PlatformFrame(ttk.Frame):
         if proc is None:
             return
         kind = self._login_kind
+        name = "抖音" if kind == "douyin" else "快手"
         rc = proc.poll()
+
+        # 登录脚本保存 Cookie 后会让浏览器保持打开，此刻进程仍在运行：先检测登录是否已成功
+        if not getattr(self, "_login_notified", False) and self._login_saved(kind) and \
+                _login_artifact_changed(kind, getattr(self, "_login_before", None)):
+            self._login_notified = True
+            self.login_var.set(self._login_status_text(kind))
+            self.status.set("%s登录成功，Cookie 已保存 ✓（浏览器窗口保持打开，可继续使用；关闭浏览器不影响登录）" % name)
+
         if rc is None:
-            if time.time() - getattr(self, "_login_started", time.time()) > 330:
+            # 仅在尚未登录成功时做超时保护；登录成功后浏览器可一直开着
+            if not self._login_notified and time.time() - getattr(self, "_login_started", time.time()) > 330:
                 try:
                     proc.terminate()
                 except Exception:
@@ -623,11 +657,14 @@ class PlatformFrame(ttk.Frame):
             return
 
         self._login_proc = None
+        notified = getattr(self, "_login_notified", False)
+        fresh = _login_artifact_changed(kind, getattr(self, "_login_before", None))
+        if rc == 0 and self._login_saved(kind) and (notified or fresh):
+            self.login_var.set(self._login_status_text(kind))
+            self.status.set("%s登录成功，Cookie 已保存 ✓（浏览器已关闭，不影响已保存的登录）" % name)
+            return
         log_txt = _tail_log(getattr(self, "_login_log", None))
         self.login_var.set(self._login_status_text(kind))
-        if rc == 0 and self._login_saved(kind):
-            self.status.set("%s登录成功，Cookie 已保存 ✓" % ("抖音" if kind == "douyin" else "快手"))
-            return
         detail = log_txt or "浏览器已关闭或等待超时"
         self.status.set("登录未完成：%s" % detail)
         messagebox.showwarning("登录未完成", "未保存新的 Cookie：\n%s" % detail)

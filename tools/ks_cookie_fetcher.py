@@ -4,7 +4,8 @@
 流程：弹出有头浏览器 -> 用户用快手 App 扫码登录 -> 脚本轮询浏览器 Cookie，
 检测到登录会话（kuaishou.server.web_st / web_ph）后自动读取全部 kuaishou Cookie
 （含 httpOnly，比 F12 手抄更全）并写入 config/kuaishou.yaml 的 cookies 字段，
-随后自动关闭浏览器。全程不需要在命令行按回车，也不依赖命令行窗口是否打开。
+随后自动写入配置。加 --keep-open 时浏览器窗口保持打开（GUI 默认如此），
+直到用户手动关闭。全程不需要在命令行按回车，也不依赖命令行窗口是否打开。
 
 用法：
     python ks_cookie_fetcher.py [--config config/kuaishou.yaml]
@@ -32,6 +33,7 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--config", default=str(DEFAULT_CONFIG), help="config.yaml 路径")
     p.add_argument("--url", default=DEFAULT_URL, help="打开的登录页")
     p.add_argument("--headless", action="store_true", help="无头模式（仅调试用）")
+    p.add_argument("--keep-open", action="store_true", help="登录成功后保持浏览器窗口打开，直到用户手动关闭（GUI 使用）")
     return p.parse_args(argv)
 
 
@@ -89,6 +91,17 @@ async def wait_for_login(context, page, timeout_s: float = LOGIN_TIMEOUT_S) -> b
         await asyncio.sleep(LOGIN_POLL_INTERVAL_S)
 
 
+async def wait_for_browser_closed(page, interval_s: float = 1.0) -> None:
+    """登录成功后保持浏览器窗口打开，直到用户手动关闭页面/浏览器。"""
+    while True:
+        try:
+            if page.is_closed():
+                return
+        except Exception:
+            return
+        await asyncio.sleep(interval_s)
+
+
 async def run(args: argparse.Namespace) -> int:
     from playwright.async_api import async_playwright
 
@@ -108,7 +121,7 @@ async def run(args: argparse.Namespace) -> int:
         try:
             print(
                 "[提示] 已打开浏览器，请在弹出的窗口中用【快手 App】扫码登录。\n"
-                "[提示] 登录成功后会自动保存 Cookie 并关闭浏览器，无需在命令行按回车或手动关闭窗口。",
+                "[提示] 登录成功后会自动保存 Cookie，无需在命令行按回车或手动关闭窗口。",
                 flush=True,
             )
             ok = await wait_for_login(ctx, page)
@@ -155,6 +168,13 @@ async def run(args: argparse.Namespace) -> int:
                         "[校验] 登录态 Cookie 齐全（kwfv1 + kuaishou.server.web*），可以开始下载。",
                         flush=True,
                     )
+                if getattr(args, "keep_open", False):
+                    print(
+                        "[提示] Cookie 已保存，浏览器窗口保持打开，可继续使用或手动关闭；"
+                        "关闭浏览器不影响已保存的登录态。",
+                        flush=True,
+                    )
+                    await wait_for_browser_closed(page)
                 return 0
 
             print(
