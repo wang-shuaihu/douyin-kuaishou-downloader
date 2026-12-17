@@ -1,0 +1,37 @@
+# ===== 敏感信息：登录态 / Cookie =====
+.cookies.json
+douyin-downloader/.cookies.json
+douyin-downloader/config/cookies.json
+config/kuaishou.yaml
+gui_urls.json
+*.log
+
+# ===== 用户个人配置（含自己的链接与路径）=====
+douyin-downloader/config.yml
+
+# ===== 依赖与缓存（体积大，不入库）=====
+.venv/
+**/.venv/
+node_modules/
+**/node_modules/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.npm/
+
+# ===== 下载产物 / 数据库 =====
+Downloaded/
+**/Downloaded/
+*.db
+*.jsonl
+
+# ===== 系统 / 编辑器 =====
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.workbuddy/
+
+# ===== 已弃用的 GPL 项目（本项目不再依赖，避免许可证冲突）=====
+KS-Downloader/

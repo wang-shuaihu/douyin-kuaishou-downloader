@@ -1,0 +1,14 @@
+# 快手下载器配置模板
+# 首次运行 GUI 会自动把本文件复制为 kuaishou.yaml
+# 下载地址也可在 GUI 里直接填写，无需手动改这里
+
+download_root: 'D:/快手'
+
+# 登录 Cookie：请在 GUI 里点【扫码登录】自动写入，通常无需手动填写
+cookies: ''
+
+# 以下为历史兼容字段，Keep 原样即可
+author_archive: true
+folder_mode: false
+work_path: D:/
+folder_name: 快手

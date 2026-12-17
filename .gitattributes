@@ -1,0 +1,18 @@
+# 统一换行符，避免跨平台克隆后脚本失效
+* text=auto
+
+# Windows 批处理保持 CRLF 原始字节（LF 会导致双击闪退）
+*.bat -text
+*.cmd -text
+
+# 跨平台脚本固定 LF
+*.sh text eol=lf
+*.py text eol=lf
+*.js text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+
+# Windows PowerShell 脚本固定 CRLF
+*.ps1 text eol=crlf

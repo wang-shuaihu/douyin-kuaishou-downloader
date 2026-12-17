@@ -1,0 +1,191 @@
+# 视频批量下载器（抖音 + 快手）
+
+一个带图形界面的批量下载工具，把 **抖音** 和 **快手** 两套下载器整合到同一个窗口里。填好作者主页或作品链接，点一下「保存并下载」即可在后台静默下载，进度实时显示在界面里。
+
+> 支持 Windows / Linux / macOS。每个视频以 `{时间}_{作品ID}` 命名，直接放在 `作者名` 目录下，**不为每个视频单独建文件夹**。默认选取源站能提供的最高画质。
+
+---
+
+## 功能特性
+
+| 功能 | 抖音 | 快手 |
+| --- | --- | --- |
+| 作者主页批量下载 | ✅ | ✅ |
+| 单作品链接下载 | ✅ | ✅ |
+| 扫码登录（免手动复制 Cookie） | ✅ | ✅ |
+| 后台静默下载 + 实时日志 | ✅ | ✅ |
+| 断点续传（已下载自动跳过） | ✅ | ✅ |
+| 内置限流 / 失败重试 | ✅ | ✅ |
+| 自定义下载目录 | ✅ | ✅ |
+
+- **统一 GUI**：两个标签页切换平台，共用一套「下载地址 / 作品链接 / 保存并下载」操作。
+- **登录简单**：点【扫码登录】用手机 App 扫码即可，Cookie 自动保存，无需去浏览器 F12 复制。
+- **失败有诊断**：登录失效会提示重新扫码；被平台限流会提示稍后重试，不再笼统报「Cookie 错误」。
+- **最高画质**：底层会按码率/分辨率挑选源站提供的最优清晰度（源站没有的清晰度无法凭空生成）。
+
+---
+
+## 一、安装
+
+### 环境要求
+
+| 依赖 | 版本 | 用途 |
+| --- | --- | --- |
+| Python | 3.10+ | 抖音下载器 / 扫码登录 / GUI |
+| Python tkinter | 随 Python 附带 | 图形界面（Linux 需单独装，见下） |
+| Node.js | 18+ | 快手下载器 |
+
+### Windows（推荐，一键安装）
+
+1. 安装 Python 3.10+：https://www.python.org/downloads/  
+   **务必勾选 `Add Python to PATH`**。
+2. 安装 Node.js 18+：https://nodejs.org/ （安装后重开命令行）。
+3. 把本仓库下载/解压到任意目录，例如 `D:\视频下载器`。
+4. **双击 `install.bat`**，等待依赖安装完成（首次可能需要几分钟）。
+5. 双击 **`视频下载器GUI.bat`** 启动图形界面。
+
+> 说明：`install.bat` 会自动创建虚拟环境、安装 Python 依赖、安装扫码登录用的 Chromium、安装快手驱动依赖，并从示例生成默认配置。重复运行是安全的。
+
+### Linux / macOS
+
+```bash
+# 1) 确认已装 Python 3.10+ 与 Node.js 18+
+python3 --version
+node --version
+
+# 2) 安装 tkinter（Debian/Ubuntu 需要；macOS 用 python.org 官方 Python 自带）
+sudo apt install python3-tk          # Debian/Ubuntu
+# sudo dnf install python3-tkinter   # Fedora
+
+# 3) 进入项目目录，一键安装
+cd 视频下载器
+bash install.sh
+
+# 4) 启动
+bash run_gui.sh
+```
+
+> Linux 上如果要在图形界面里用【扫码登录】，请**从终端运行 `bash run_gui.sh`**，这样扫码后的确认提示才能在终端里看到并按回车。
+
+### 手动安装（可选）
+
+如果一键脚本在你的环境里不适用，可手动执行：
+
+```bash
+# Python 环境与依赖
+python -m venv douyin-downloader/.venv
+douyin-downloader/.venv/bin/python -m pip install -r douyin-downloader/requirements.txt
+douyin-downloader/.venv/bin/python -m pip install "playwright>=1.40.0"
+douyin-downloader/.venv/bin/python -m playwright install chromium
+
+# 快手驱动依赖
+cd ks-polydl && npm install
+
+# 生成默认配置
+cp douyin-downloader/config.example.yml douyin-downloader/config.yml
+cp config/kuaishou.example.yaml config/kuaishou.yaml
+```
+
+---
+
+## 二、使用
+
+1. 双击 `视频下载器GUI.bat`（Linux/macOS：`bash run_gui.sh`）。
+2. 切到 **抖音** 或 **快手** 标签页。
+3. 填写：
+   - **下载地址**：例如 `D:\抖音` 或 `/home/me/抖音`（程序会自动创建目录）；
+   - **作品链接**：每行一个，支持作者主页链接和单个作品链接。
+4. （可选）点【扫码登录】：用手机 App 扫码，回到终端窗口按回车保存。
+   - 下载作者主页批量作品时通常需要登录；单作品链接有时可免登录。
+5. 点【保存并下载】，进度会实时显示在下方日志区。
+6. 下载完成后文件位于：`下载地址\作者名\`。已存在的文件会自动跳过，可随时中断重跑。
+
+### 链接格式示例
+
+```
+# 抖音作者主页
+https://www.douyin.com/user/MS4wLjABAAAA...
+
+# 快手作者主页
+https://www.kuaishou.com/profile/3xswdyjqyfv56km
+
+# 单作品链接也支持（抖音 / 快手短视频链接）
+```
+
+### 命令行菜单（可选）
+
+Windows 下双击 `视频下载器.bat` 会打开一个文本菜单，可用于快速修改两个平台的下载地址；下载本体仍建议使用 GUI。
+
+---
+
+## 三、常见问题
+
+**Q：界面顶部显示「缺失」怎么办？**  
+A：说明对应环境没装好。重新运行一次安装脚本（`install.bat` / `bash install.sh`）。`Node.js:缺失` 需确认 `node -v` 可用并已加入 PATH，安装后记得重开程序。
+
+**Q：提示「登录态失效 / 请先扫码登录」？**  
+A：点对应标签页的【扫码登录】，用手机 App 扫码并在终端按回车。Cookie 过期是正常现象，重新扫一次即可。
+
+**Q：快手下载提示「服务器异常，稍后重试 / 操作太快了」？**  
+A：这是快手触发了限流（短时间请求过多），**不是 Cookie 失效，也不用重新扫码**。程序会自动退避重试；若仍失败，等 10–30 分钟或换个时间段再点下载即可。已下载的文件会保留并自动跳过。
+
+**Q：快手提示「触发风控验证码」？**  
+A：说明当前网络/账号被平台风控。稍后再试，或换网络环境，必要时先在浏览器里完成一次验证。
+
+**Q：扫码登录点击后没有反应？**  
+A：确认已安装 Chromium 组件：进入 `douyin-downloader` 目录运行 `.venv\Scripts\python -m playwright install chromium`（Linux/macOS 用 `.venv/bin/python`）。另外登录窗口弹出后，需要**回到黑色终端窗口按回车**才会保存 Cookie。
+
+**Q：下载的视频没有声音 / 画质不是 1080p？**  
+A：画质取决于源站实际提供的最高档位；本工具会选最优档，但无法生成源站没有的清晰度。声音异常多为源作品本身无音轨。
+
+**Q：能下载私密 / 付费 / 需要权限的内容吗？**  
+A：不能。本工具只能下载登录账号有权访问的公开内容。
+
+---
+
+## 四、目录结构
+
+```
+.
+├── video_gui.py               # 图形界面主程序（跨平台）
+├── 视频下载器GUI.bat           # Windows GUI 启动器
+├── run_gui.sh                 # Linux/macOS GUI 启动器
+├── install.bat / install.ps1  # Windows 一键安装
+├── install.sh                 # Linux/macOS 一键安装
+├── 视频下载器.bat / download_hub.ps1  # Windows 文本菜单（可选）
+├── config/                    # 快手配置（kuaishou.yaml 不会入库）
+│   └── kuaishou.example.yaml
+├── tools/ks_cookie_fetcher.py # 快手扫码登录
+├── douyin-downloader/         # 抖音下载器（MIT，独立子项目）
+├── ks-polydl/                 # 快手下载驱动（Node.js + polydl）
+├── LICENSE                    # 本项目 MIT 许可证
+└── README.md
+```
+
+---
+
+## 五、安全与隐私
+
+- Cookie 只保存在**本地**配置文件里（`.cookies.json`、`config/kuaishou.yaml`），不会上传到任何服务器；这些文件已加入 `.gitignore`，**请勿提交或分享**。
+- 首次使用请先运行安装脚本生成配置；本仓库不包含任何人的登录态。
+- 扫码登录使用浏览器自动化，仅在本机读取 Cookie。
+
+---
+
+## 六、许可证
+
+本项目自身代码采用 **MIT License**（见 [LICENSE](LICENSE)）。集成的第三方组件：
+
+- [douyin-downloader](https://github.com/jiji262/douyin-downloader) — MIT
+- [polydl](https://github.com/Everless321/PolyDL) — MIT
+
+各组件的原始许可证文件随代码保留在其子目录中。旧版 `KS-Downloader/`（GPL-3.0）已从本项目移除依赖并在 `.gitignore` 中排除，避免许可证冲突。
+
+---
+
+## 七、免责声明
+
+- 本项目仅用于**个人学习与研究**，请遵守抖音、快手等平台的服务条款与相关法律法规。
+- 下载内容可能受版权保护，请勿用于商业用途或侵犯他人合法权益；因使用本工具产生的任何责任由使用者自行承担。
+- 本项目与抖音、快手及其运营公司**无任何关联**，也不代表其立场。
+- 工具按「原样」提供，不附带任何明示或暗示的保证；使用风险自负。
