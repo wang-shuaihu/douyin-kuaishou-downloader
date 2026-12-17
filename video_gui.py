@@ -111,6 +111,30 @@ def no_window_flags():
     return getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WIN else 0
 
 
+def _fix_dy_post_limit():
+    """修复旧版示例配置遗留的 number.post: 1 —— 它会让主页批量只下载 1 个作品。
+
+    仅当 number 段为「post: 1 且其余模式均为 0」（旧示例原样）时改成 0（不限制）；
+    手动改成其它数值的配置不受影响。
+    """
+    try:
+        if not DY_CFG.exists():
+            return
+        text = DY_CFG.read_text(encoding="utf-8")
+        m = re.search(r"(?m)^number:[ \t]*\r?\n((?:[ \t]+\w+:.*\r?\n?)+)", text)
+        if not m:
+            return
+        block = m.group(1)
+        vals = dict(re.findall(r"(?m)^[ \t]+(\w+):[ \t]*(\d+)", block))
+        if vals.get("post") != "1" or any(v != "0" for k, v in vals.items() if k != "post"):
+            return
+        new_block = re.sub(r"(?m)^([ \t]+post:[ \t]*)1([ \t]*(?:#.*)?)$", r"\g<1>0\g<2>", block, count=1)
+        if new_block != block:
+            DY_CFG.write_text(text[:m.start(1)] + new_block + text[m.end(1):], encoding="utf-8")
+    except Exception:
+        pass
+
+
 def ensure_configs():
     """首次运行（如刚 clone）从示例配置生成可用配置，避免找不到文件。"""
     try:
@@ -118,6 +142,7 @@ def ensure_configs():
             shutil.copyfile(DY_CFG_EXAMPLE, DY_CFG)
     except Exception:
         pass
+    _fix_dy_post_limit()
     try:
         if not KS_CFG.exists() and KS_CFG_EXAMPLE.exists():
             shutil.copyfile(KS_CFG_EXAMPLE, KS_CFG)

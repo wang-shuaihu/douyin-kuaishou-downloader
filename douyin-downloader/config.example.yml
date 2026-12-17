@@ -45,7 +45,8 @@ mode:
   - post
 
 number:
-  post: 1
+  # 每个模式最多下载的作品数：0 = 不限制（下载作者主页全部作品），N = 最多 N 个
+  post: 0
   like: 0
   allmix: 0
   mix: 0
