@@ -1,7 +1,7 @@
 link:
   - https://www.douyin.com/user/MS4wLjABAAAA6O7EZyfDRYXxJrUTpf91K3tmB4rBROkAw-nYMfld8ss
 
-path: ./Downloaded/
+path: '~/抖音'
 
 # 是否下载视频文件；关闭后仍可按下方开关保存原始封面、音乐、头像或 JSON。
 # 默认只保存视频本体，其余附带产物按需打开。

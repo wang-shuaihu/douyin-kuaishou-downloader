@@ -157,8 +157,11 @@ def norm_path(p):
     """统一为正斜杠作为内部存储格式，并合并重复斜杠。"""
     p = str(p or "").strip().strip('"').strip("'")
     p = p.replace("\\", "/")
-    if p.startswith("~/"):
-        p = str(Path.home()) + p[1:]
+    # 展开 ~ 为用户目录（必须转成正斜杠，否则 Windows 下会混入反斜杠）
+    if p == "~":
+        p = Path.home().as_posix()
+    elif p.startswith("~/"):
+        p = Path.home().as_posix() + p[1:]
     # 合并重复斜杠；保留 UNC 开头的 //
     prefix = "//" if p.startswith("//") else ""
     body = p[2:] if prefix else p
@@ -247,7 +250,7 @@ def read_ks():
         text = KS_CFG.read_text(encoding="utf-8-sig")
         m = re.search(r"(?m)^download_root:\s*'?([^']*)'?", text)
         if m and m.group(1).strip():
-            path = disp_path(m.group(1))
+            path = disp_path(norm_path(m.group(1).strip()))
         else:
             work, folder = "", ""
             m = re.search(r"(?m)^work_path:\s*(.+)$", text)
