@@ -135,6 +135,51 @@ async def wait_for_browser_closed(page, interval_s: float = 1.0) -> None:
         await asyncio.sleep(interval_s)
 
 
+# Playwright 默认会把页面锁在 1280x720 视口并开成小窗口，扫码登录不好用。
+# 有头模式：--start-maximized 最大化窗口 + no_viewport 让页面铺满窗口。
+BROWSER_LAUNCH_ARGS = ("--start-maximized",)
+
+
+async def launch_login_browser(playwright, headless: bool = False):
+    """启动扫码登录用的浏览器；有头模式最大化并让页面铺满窗口。"""
+    if headless:
+        return await playwright.chromium.launch(headless=True)
+    return await playwright.chromium.launch(headless=False, args=list(BROWSER_LAUNCH_ARGS))
+
+
+async def new_login_context(browser, headless: bool = False):
+    """有头模式不锁视口（no_viewport），页面跟随窗口大小；无头模式用默认视口便于调试。"""
+    if headless:
+        return await browser.new_context()
+    return await browser.new_context(no_viewport=True)
+
+
+async def maximize_window(browser, page) -> None:
+    """通过 CDP 再确保窗口最大化（部分环境下 --start-maximized 会被覆盖）。"""
+    try:
+        cdp = await browser.new_browser_cdp_session()
+    except Exception:
+        return
+    try:
+        targets = await cdp.send("Target.getTargets")
+        pages = [t for t in (targets.get("targetInfos") or []) if t.get("type") == "page"]
+        target_id = pages[0]["targetId"] if pages else None
+        info = await cdp.send("Browser.getWindowForTarget", {"targetId": target_id} if target_id else {})
+        window_id = info.get("windowId")
+        if window_id is not None:
+            await cdp.send(
+                "Browser.setWindowBounds",
+                {"windowId": window_id, "bounds": {"windowState": "maximized"}},
+            )
+    except Exception:
+        pass
+    finally:
+        try:
+            await cdp.detach()
+        except Exception:
+            pass
+
+
 async def run(args: argparse.Namespace) -> int:
     from playwright.async_api import async_playwright
 
@@ -144,9 +189,11 @@ async def run(args: argparse.Namespace) -> int:
         return 1
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=args.headless)
-        ctx = await browser.new_context()
+        browser = await launch_login_browser(p, headless=args.headless)
+        ctx = await new_login_context(browser, headless=args.headless)
         page = await ctx.new_page()
+        if not args.headless:
+            await maximize_window(browser, page)
         nav = asyncio.create_task(
             page.goto(args.url, wait_until="domcontentloaded", timeout=120_000)
         )

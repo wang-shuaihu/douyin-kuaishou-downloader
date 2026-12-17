@@ -40,6 +40,49 @@ LOGIN_COOKIE_KEYS = ("sessionid", "sessionid_ss")
 LOGIN_POLL_INTERVAL_S = 1.0
 LOGIN_SETTLE_S = 1.5
 LOGIN_TIMEOUT_S = 300.0
+# Playwright 默认会把页面锁在 1280x720 视口并开成小窗口，扫码登录不好用。
+# 有头模式：--start-maximized 最大化窗口 + no_viewport 让页面铺满窗口。
+BROWSER_LAUNCH_ARGS = ("--start-maximized",)
+
+
+async def launch_login_browser(browser_factory, engine: str, headless: bool = False):
+    """启动扫码登录用的浏览器；有头模式最大化窗口（仅 Chromium 支持相关启动参数）。"""
+    if headless or engine != "chromium":
+        return await browser_factory.launch(headless=headless)
+    return await browser_factory.launch(headless=False, args=list(BROWSER_LAUNCH_ARGS))
+
+
+async def new_login_context(browser, headless: bool = False):
+    """有头模式不锁视口（no_viewport），页面跟随窗口大小；无头模式用默认视口便于调试。"""
+    if headless:
+        return await browser.new_context()
+    return await browser.new_context(no_viewport=True)
+
+
+async def maximize_window(browser: Any, page: Any) -> None:
+    """通过 CDP 再确保窗口最大化（部分环境下 --start-maximized 会被覆盖）。"""
+    try:
+        cdp = await browser.new_browser_cdp_session()
+    except Exception:
+        return
+    try:
+        targets = await cdp.send("Target.getTargets")
+        pages = [t for t in (targets.get("targetInfos") or []) if t.get("type") == "page"]
+        target_id = pages[0]["targetId"] if pages else None
+        info = await cdp.send("Browser.getWindowForTarget", {"targetId": target_id} if target_id else {})
+        window_id = info.get("windowId")
+        if window_id is not None:
+            await cdp.send(
+                "Browser.setWindowBounds",
+                {"windowId": window_id, "bounds": {"windowState": "maximized"}},
+            )
+    except Exception:
+        pass
+    finally:
+        try:
+            await cdp.detach()
+        except Exception:
+            pass
 
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
@@ -98,9 +141,11 @@ async def capture_cookies(args: argparse.Namespace) -> int:
 
     async with async_playwright() as p:
         browser_factory = getattr(p, args.browser)
-        browser = await browser_factory.launch(headless=args.headless)
-        context = await browser.new_context()
+        browser = await launch_login_browser(browser_factory, args.browser, args.headless)
+        context = await new_login_context(browser, args.headless)
         page = await context.new_page()
+        if not args.headless:
+            await maximize_window(browser, page)
         observed_cookie_headers: List[str] = []
         observed_mstokens: List[str] = []
 
